@@ -107,10 +107,10 @@ async function connectMongo(force = false): Promise<Collection<StoredSubmission>
       if (safeMsg.includes('tlsv1 alert internal error') || safeMsg.includes('ERR_SSL_TLSV1_ALERT_INTERNAL_ERROR')) {
         lastMongoDiagnostic =
           'MongoDB Atlas rejected the TLS handshake. Add 0.0.0.0/0 under Atlas Network Access -> IP Access List.';
-        console.error(`MongoDB Atlas connection failed: ${lastMongoDiagnostic}`);
+        console.warn(`MongoDB Atlas connection warning: ${lastMongoDiagnostic}`);
       } else {
         lastMongoDiagnostic = 'MongoDB Atlas connection failed. Verify Network Access (0.0.0.0/0) and MONGODB_URI.';
-        console.error('MongoDB Atlas connection failed:', errCode ? `[${errCode}] ${safeMsg}` : safeMsg);
+        console.warn('MongoDB Atlas connection warning:', errCode ? `[${errCode}] ${safeMsg}` : safeMsg);
       }
       lastConnectFailureAt = Date.now();
       mongoClient = null;
