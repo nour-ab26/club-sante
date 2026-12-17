@@ -1,0 +1,8 @@
+{
+  "name": "Health & Environment Club – Institut Al Imtiez, Douz",
+  "description": "Official multilingual digital platform and ecological footprint calculator for the Health & Environment Club at Institut Al Imtiez, Douz (نادي الصحة والبيئة بمعهد الامتياز بدوز).",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
