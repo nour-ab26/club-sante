@@ -1,9 +1,8 @@
 import dotenv from 'dotenv';
 import express from 'express';
 import type { Request, Response } from 'express';
-import fs from 'fs';
 import { MongoClient } from 'mongodb';
-import type { Collection } from 'mongodb';
+import type { Collection, Db } from 'mongodb';
 import path from 'path';
 
 dotenv.config();
@@ -26,13 +25,15 @@ interface StoredSubmission {
   overallResult: 'low' | 'moderate' | 'high';
 }
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-const RESPONSES_JSON_PATH = path.resolve(DATA_DIR, 'responses.json');
+type SubmissionSummaryProjection = Omit<StoredSubmission, 'answers' | 'responseId' | 'submissionDate'>;
+
 const DB_NAME = process.env.MONGODB_DB_NAME?.trim() || 'health_env_club_douz';
 const COLLECTION_NAME = 'footprint_submissions';
 
 let mongoClient: MongoClient | null = null;
+let mongoDb: Db | null = null;
 let mongoCollection: Collection<StoredSubmission> | null = null;
+let mongoConnecting: Promise<Collection<StoredSubmission> | null> | null = null;
 
 const ALLOWED_ANSWER_OPTIONS: Record<string, Set<string>> = {
   primaryMode: new Set(['walk_bike', 'public_transit', 'carpool', 'motorcycle', 'private_car']),
@@ -59,70 +60,47 @@ const ALLOWED_ANSWER_OPTIONS: Record<string, Set<string>> = {
   aiTools: new Set(['rarely', 'weekly', 'daily_moderate', 'daily_heavy']),
 };
 
-async function initMongo(): Promise<void> {
+async function connectMongo(): Promise<Collection<StoredSubmission> | null> {
+  if (mongoCollection) {
+    return mongoCollection;
+  }
+
   const uri = process.env.MONGODB_URI?.trim();
   if (!uri) {
-    return;
+    return null;
   }
 
-  try {
-    const client = new MongoClient(uri, {
-      serverSelectionTimeoutMS: 5000,
-    });
-    await client.connect();
-    const db = client.db(DB_NAME);
-    const collection = db.collection<StoredSubmission>(COLLECTION_NAME);
-    await collection.createIndex({ responseId: 1 }, { unique: true });
-    await collection.createIndex({ submissionDate: -1 });
-    mongoClient = client;
-    mongoCollection = collection;
-    console.log(`Connected to MongoDB database "${DB_NAME}"`);
-  } catch (err) {
-    console.error('MongoDB connection failed; falling back to local JSON storage.', err);
-    mongoClient = null;
-    mongoCollection = null;
+  if (mongoConnecting) {
+    return mongoConnecting;
   }
-}
 
-function ensureDataDir(): void {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-  }
-}
+  mongoConnecting = (async () => {
+    try {
+      const client = new MongoClient(uri, {
+        serverSelectionTimeoutMS: 5000,
+      });
+      await client.connect();
+      const db = client.db(DB_NAME);
+      const collection = db.collection<StoredSubmission>(COLLECTION_NAME);
+      await collection.createIndex({ responseId: 1 }, { unique: true });
+      await collection.createIndex({ submissionDate: -1 });
+      mongoClient = client;
+      mongoDb = db;
+      mongoCollection = collection;
+      console.log(`Connected to MongoDB Atlas database "${DB_NAME}"`);
+      return collection;
+    } catch (err) {
+      console.error('MongoDB Atlas connection failed:', err);
+      mongoClient = null;
+      mongoDb = null;
+      mongoCollection = null;
+      return null;
+    } finally {
+      mongoConnecting = null;
+    }
+  })();
 
-function readLocalSubmissions(): StoredSubmission[] {
-  ensureDataDir();
-  if (!fs.existsSync(RESPONSES_JSON_PATH)) {
-    return [];
-  }
-  try {
-    const raw = fs.readFileSync(RESPONSES_JSON_PATH, 'utf-8');
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as StoredSubmission[]) : [];
-  } catch {
-    return [];
-  }
-}
-
-function writeLocalSubmissions(items: StoredSubmission[]): void {
-  ensureDataDir();
-  fs.writeFileSync(RESPONSES_JSON_PATH, JSON.stringify(items, null, 2), 'utf-8');
-}
-
-async function readSubmissions(): Promise<StoredSubmission[]> {
-  if (mongoCollection) {
-    return await mongoCollection.find({}, { projection: { _id: 0 } }).toArray();
-  }
-  return readLocalSubmissions();
-}
-
-async function saveSubmission(record: StoredSubmission): Promise<void> {
-  if (mongoCollection) {
-    await mongoCollection.insertOne({ ...record });
-    return;
-  }
-  const existing = readLocalSubmissions();
-  writeLocalSubmissions([...existing, record]);
+  return mongoConnecting;
 }
 
 function validateNumber(val: unknown, min: number, max: number): number | null {
@@ -145,9 +123,9 @@ function sanitizeAnswers(raw: unknown): Record<string, string> | null {
   return cleaned;
 }
 
-function computeSummaryStats(submissions: StoredSubmission[]) {
+function computeSummaryStats(submissions: SubmissionSummaryProjection[]) {
   const count = submissions.length;
-  const avg = (fn: (s: StoredSubmission) => number) =>
+  const avg = (fn: (s: SubmissionSummaryProjection) => number) =>
     count === 0 ? 0 : Math.round(submissions.reduce((acc, s) => acc + fn(s), 0) / count);
 
   const categoryAverages = {
@@ -207,25 +185,76 @@ function computeSummaryStats(submissions: StoredSubmission[]) {
 }
 
 async function startServer() {
-  await initMongo();
+  await connectMongo();
+  if (!mongoCollection) {
+    console.warn(
+      'MONGODB_URI is not configured or unreachable. Set MONGODB_URI to enable database persistence.'
+    );
+  }
 
   const app = express();
   app.use(express.json({ limit: '64kb' }));
 
-  app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({
-      status: 'ok',
-      storage: mongoCollection ? 'mongodb' : 'local_json',
-    });
+  app.get('/api/health', async (_req: Request, res: Response) => {
+    const collection = await connectMongo();
+    if (!collection || !mongoDb) {
+      res.status(200).json({
+        status: 'ok',
+        database: process.env.MONGODB_URI?.trim() ? 'disconnected' : 'not_configured',
+      });
+      return;
+    }
+
+    try {
+      await mongoDb.command({ ping: 1 });
+      res.status(200).json({
+        status: 'ok',
+        database: 'mongodb',
+      });
+    } catch {
+      res.status(503).json({
+        status: 'error',
+        database: 'disconnected',
+      });
+    }
   });
 
   app.get('/api/stats', async (_req: Request, res: Response) => {
+    const collection = await connectMongo();
+    if (!collection) {
+      res.status(503).json({
+        error: 'MongoDB database is not configured or unavailable.',
+      });
+      return;
+    }
+
     try {
-      const submissions = await readSubmissions();
+      const submissions = await collection
+        .find(
+          {},
+          {
+            projection: {
+              _id: 0,
+              language: 1,
+              transportationScore: 1,
+              energyScore: 1,
+              foodScore: 1,
+              waterScore: 1,
+              consumptionScore: 1,
+              digitalScore: 1,
+              estimatedCarbonKg: 1,
+              ecologicalFootprintGha: 1,
+              waterLitersDay: 1,
+              overallImpactScore: 1,
+              overallResult: 1,
+            },
+          }
+        )
+        .toArray();
       res.json(computeSummaryStats(submissions));
     } catch (err) {
-      console.error('Stats read error:', err);
-      res.status(500).json({ error: 'Unable to load statistics.' });
+      console.error('MongoDB stats read error:', err);
+      res.status(500).json({ error: 'Unable to load statistics from MongoDB.' });
     }
   });
 
@@ -281,6 +310,14 @@ async function startServer() {
       return;
     }
 
+    const collection = await connectMongo();
+    if (!collection) {
+      res.status(503).json({
+        error: 'MongoDB database is not configured or unavailable.',
+      });
+      return;
+    }
+
     const now = new Date();
     const responseId = `HSE-${now.getFullYear()}${String(now.getMonth() + 1).padStart(
       2,
@@ -306,7 +343,7 @@ async function startServer() {
     };
 
     try {
-      await saveSubmission(record);
+      await collection.insertOne({ ...record });
 
       res.status(201).json({
         ok: true,
@@ -314,9 +351,13 @@ async function startServer() {
         submissionDate: record.submissionDate,
       });
     } catch (err) {
-      console.error('Submission save error:', err);
-      res.status(500).json({ error: 'Unable to save assessment result.' });
+      console.error('MongoDB submission save error:', err);
+      res.status(500).json({ error: 'Unable to save assessment result to MongoDB.' });
     }
+  });
+
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
   });
 
   if (process.env.NODE_ENV !== 'production') {
