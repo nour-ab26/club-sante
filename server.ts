@@ -35,6 +35,7 @@ let mongoDb: Db | null = null;
 let mongoCollection: Collection<StoredSubmission> | null = null;
 let mongoConnecting: Promise<Collection<StoredSubmission> | null> | null = null;
 let lastConnectFailureAt = 0;
+let lastMongoDiagnostic: string | null = null;
 
 const RECONNECT_COOLDOWN_MS = 10000;
 
@@ -95,10 +96,19 @@ async function connectMongo(force = false): Promise<Collection<StoredSubmission>
       mongoDb = db;
       mongoCollection = collection;
       lastConnectFailureAt = 0;
+      lastMongoDiagnostic = null;
       console.log(`Connected to MongoDB Atlas database "${DB_NAME}"`);
       return collection;
     } catch (err) {
-      console.error('MongoDB Atlas connection failed:', err);
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('tlsv1 alert internal error') || msg.includes('ERR_SSL_TLSV1_ALERT_INTERNAL_ERROR')) {
+        lastMongoDiagnostic =
+          'MongoDB Atlas rejected the TLS handshake. Add 0.0.0.0/0 under Atlas Network Access -> IP Access List.';
+        console.error(`MongoDB Atlas connection failed: ${lastMongoDiagnostic}`);
+      } else {
+        lastMongoDiagnostic = 'MongoDB Atlas server selection failed. Verify Network Access (0.0.0.0/0) and MONGODB_URI.';
+        console.error('MongoDB Atlas connection failed:', msg);
+      }
       lastConnectFailureAt = Date.now();
       mongoClient = null;
       mongoDb = null;
@@ -210,6 +220,7 @@ async function startServer() {
       res.status(200).json({
         status: 'ok',
         database: process.env.MONGODB_URI?.trim() ? 'disconnected' : 'not_configured',
+        ...(lastMongoDiagnostic ? { hint: lastMongoDiagnostic } : {}),
       });
       return;
     }
