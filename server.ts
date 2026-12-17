@@ -34,6 +34,9 @@ let mongoClient: MongoClient | null = null;
 let mongoDb: Db | null = null;
 let mongoCollection: Collection<StoredSubmission> | null = null;
 let mongoConnecting: Promise<Collection<StoredSubmission> | null> | null = null;
+let lastConnectFailureAt = 0;
+
+const RECONNECT_COOLDOWN_MS = 10000;
 
 const ALLOWED_ANSWER_OPTIONS: Record<string, Set<string>> = {
   primaryMode: new Set(['walk_bike', 'public_transit', 'carpool', 'motorcycle', 'private_car']),
@@ -60,7 +63,7 @@ const ALLOWED_ANSWER_OPTIONS: Record<string, Set<string>> = {
   aiTools: new Set(['rarely', 'weekly', 'daily_moderate', 'daily_heavy']),
 };
 
-async function connectMongo(): Promise<Collection<StoredSubmission> | null> {
+async function connectMongo(force = false): Promise<Collection<StoredSubmission> | null> {
   if (mongoCollection) {
     return mongoCollection;
   }
@@ -72,6 +75,10 @@ async function connectMongo(): Promise<Collection<StoredSubmission> | null> {
 
   if (mongoConnecting) {
     return mongoConnecting;
+  }
+
+  if (!force && lastConnectFailureAt > 0 && Date.now() - lastConnectFailureAt < RECONNECT_COOLDOWN_MS) {
+    return null;
   }
 
   mongoConnecting = (async () => {
@@ -87,10 +94,12 @@ async function connectMongo(): Promise<Collection<StoredSubmission> | null> {
       mongoClient = client;
       mongoDb = db;
       mongoCollection = collection;
+      lastConnectFailureAt = 0;
       console.log(`Connected to MongoDB Atlas database "${DB_NAME}"`);
       return collection;
     } catch (err) {
       console.error('MongoDB Atlas connection failed:', err);
+      lastConnectFailureAt = Date.now();
       mongoClient = null;
       mongoDb = null;
       mongoCollection = null;
@@ -212,6 +221,9 @@ async function startServer() {
         database: 'mongodb',
       });
     } catch {
+      mongoClient = null;
+      mongoDb = null;
+      mongoCollection = null;
       res.status(503).json({
         status: 'error',
         database: 'disconnected',
