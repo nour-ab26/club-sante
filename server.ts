@@ -1,8 +1,10 @@
 import dotenv from 'dotenv';
-import express, { Request, Response } from 'express';
+import express from 'express';
+import type { Request, Response } from 'express';
 import fs from 'fs';
+import { MongoClient } from 'mongodb';
+import type { Collection } from 'mongodb';
 import path from 'path';
-import { createServer as createViteServer } from 'vite';
 
 dotenv.config();
 
@@ -26,31 +28,61 @@ interface StoredSubmission {
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const RESPONSES_JSON_PATH = path.resolve(DATA_DIR, 'responses.json');
+const DB_NAME = process.env.MONGODB_DB_NAME?.trim() || 'health_env_club_douz';
+const COLLECTION_NAME = 'footprint_submissions';
 
-const ALLOWED_ANSWER_KEYS = new Set([
-  'primaryMode',
-  'carFrequency',
-  'transitFrequency',
-  'activeFrequency',
-  'dailyDistance',
-  'homeEnergySource',
-  'acUsage',
-  'deviceHours',
-  'switchOffHabit',
-  'meatFrequency',
-  'localFood',
-  'seasonalFood',
-  'foodWaste',
-  'showerDuration',
-  'runningWater',
-  'waterSavingHabits',
-  'waterIntensive',
-  'newClothes',
-  'deviceReplacement',
-  'recycleReuse',
-  'streamingDigital',
-  'aiTools',
-]);
+let mongoClient: MongoClient | null = null;
+let mongoCollection: Collection<StoredSubmission> | null = null;
+
+const ALLOWED_ANSWER_OPTIONS: Record<string, Set<string>> = {
+  primaryMode: new Set(['walk_bike', 'public_transit', 'carpool', 'motorcycle', 'private_car']),
+  carFrequency: new Set(['never', 'rarely', 'weekly', 'daily']),
+  transitFrequency: new Set(['daily', 'regularly', 'occasionally', 'never']),
+  activeFrequency: new Set(['daily', 'often', 'occasionally', 'rarely']),
+  dailyDistance: new Set(['under_5', '5_15', '15_35', 'over_35']),
+  homeEnergySource: new Set(['solar_hybrid', 'grid_lpg', 'mainly_fossil_lpg']),
+  acUsage: new Set(['never_rarely', 'moderate_summer', 'frequent_summer', 'year_round_heavy']),
+  deviceHours: new Set(['under_2', '2_5', '5_8', 'over_8']),
+  switchOffHabit: new Set(['always', 'usually', 'sometimes', 'rarely']),
+  meatFrequency: new Set(['rarely_never', '1_2_week', '3_5_week', 'daily']),
+  localFood: new Set(['always_often', 'sometimes', 'rarely']),
+  seasonalFood: new Set(['always_often', 'sometimes', 'rarely']),
+  foodWaste: new Set(['minimal', 'moderate', 'significant']),
+  showerDuration: new Set(['under_5', '5_10', '10_15', 'over_15']),
+  runningWater: new Set(['never', 'occasionally', 'often']),
+  waterSavingHabits: new Set(['consistently', 'sometimes', 'rarely']),
+  waterIntensive: new Set(['rarely', 'monthly', 'weekly']),
+  newClothes: new Set(['rarely_secondhand', 'seasonal', 'monthly', 'frequent']),
+  deviceReplacement: new Set(['over_4_years', '2_4_years', 'every_1_2_years']),
+  recycleReuse: new Set(['always', 'often', 'sometimes', 'rarely']),
+  streamingDigital: new Set(['light', 'moderate', 'heavy']),
+  aiTools: new Set(['rarely', 'weekly', 'daily_moderate', 'daily_heavy']),
+};
+
+async function initMongo(): Promise<void> {
+  const uri = process.env.MONGODB_URI?.trim();
+  if (!uri) {
+    return;
+  }
+
+  try {
+    const client = new MongoClient(uri, {
+      serverSelectionTimeoutMS: 5000,
+    });
+    await client.connect();
+    const db = client.db(DB_NAME);
+    const collection = db.collection<StoredSubmission>(COLLECTION_NAME);
+    await collection.createIndex({ responseId: 1 }, { unique: true });
+    await collection.createIndex({ submissionDate: -1 });
+    mongoClient = client;
+    mongoCollection = collection;
+    console.log(`Connected to MongoDB database "${DB_NAME}"`);
+  } catch (err) {
+    console.error('MongoDB connection failed; falling back to local JSON storage.', err);
+    mongoClient = null;
+    mongoCollection = null;
+  }
+}
 
 function ensureDataDir(): void {
   if (!fs.existsSync(DATA_DIR)) {
@@ -58,7 +90,7 @@ function ensureDataDir(): void {
   }
 }
 
-function readStoredSubmissions(): StoredSubmission[] {
+function readLocalSubmissions(): StoredSubmission[] {
   ensureDataDir();
   if (!fs.existsSync(RESPONSES_JSON_PATH)) {
     return [];
@@ -72,9 +104,25 @@ function readStoredSubmissions(): StoredSubmission[] {
   }
 }
 
-function writeStoredSubmissions(items: StoredSubmission[]): void {
+function writeLocalSubmissions(items: StoredSubmission[]): void {
   ensureDataDir();
   fs.writeFileSync(RESPONSES_JSON_PATH, JSON.stringify(items, null, 2), 'utf-8');
+}
+
+async function readSubmissions(): Promise<StoredSubmission[]> {
+  if (mongoCollection) {
+    return await mongoCollection.find({}, { projection: { _id: 0 } }).toArray();
+  }
+  return readLocalSubmissions();
+}
+
+async function saveSubmission(record: StoredSubmission): Promise<void> {
+  if (mongoCollection) {
+    await mongoCollection.insertOne({ ...record });
+    return;
+  }
+  const existing = readLocalSubmissions();
+  writeLocalSubmissions([...existing, record]);
 }
 
 function validateNumber(val: unknown, min: number, max: number): number | null {
@@ -87,9 +135,9 @@ function sanitizeAnswers(raw: unknown): Record<string, string> | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const input = raw as Record<string, unknown>;
   const cleaned: Record<string, string> = {};
-  for (const key of ALLOWED_ANSWER_KEYS) {
+  for (const [key, allowedValues] of Object.entries(ALLOWED_ANSWER_OPTIONS)) {
     const val = input[key];
-    if (typeof val !== 'string' || val.length === 0 || val.length > 40) {
+    if (typeof val !== 'string' || !allowedValues.has(val)) {
       return null;
     }
     cleaned[key] = val;
@@ -159,20 +207,34 @@ function computeSummaryStats(submissions: StoredSubmission[]) {
 }
 
 async function startServer() {
+  await initMongo();
+
   const app = express();
   app.use(express.json({ limit: '64kb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ status: 'ok' });
+    res.json({
+      status: 'ok',
+      storage: mongoCollection ? 'mongodb' : 'local_json',
+    });
   });
 
-  app.get('/api/stats', (_req: Request, res: Response) => {
-    const submissions = readStoredSubmissions();
-    res.json(computeSummaryStats(submissions));
+  app.get('/api/stats', async (_req: Request, res: Response) => {
+    try {
+      const submissions = await readSubmissions();
+      res.json(computeSummaryStats(submissions));
+    } catch (err) {
+      console.error('Stats read error:', err);
+      res.status(500).json({ error: 'Unable to load statistics.' });
+    }
   });
 
-  app.post('/api/submissions', (req: Request, res: Response) => {
+  app.post('/api/submissions', async (req: Request, res: Response) => {
     const body = req.body as Record<string, unknown>;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      res.status(400).json({ error: 'Invalid request payload.' });
+      return;
+    }
 
     const lang = body.language;
     if (lang !== 'ar' && lang !== 'en' && lang !== 'fr') {
@@ -244,9 +306,7 @@ async function startServer() {
     };
 
     try {
-      const existing = readStoredSubmissions();
-      const updated = [...existing, record];
-      writeStoredSubmissions(updated);
+      await saveSubmission(record);
 
       res.status(201).json({
         ok: true,
@@ -260,6 +320,7 @@ async function startServer() {
   });
 
   if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -273,10 +334,19 @@ async function startServer() {
     });
   }
 
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT) || 3000;
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on http://0.0.0.0:${PORT}`);
   });
+
+  const shutdown = async () => {
+    if (mongoClient) {
+      await mongoClient.close();
+    }
+    process.exit(0);
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
 }
 
 startServer();
